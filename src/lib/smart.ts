@@ -11,7 +11,7 @@ import { useNow } from "@/lib/use-now";
 import { useFatigueAdjustments } from "@/lib/fatigue-adjust";
 import { computeRecovery, WINDOW_DAYS, type FatigueSet, type MuscleRecovery } from "@/lib/recovery";
 import { loadFor, suggestNext, type Suggestion } from "@/lib/progression";
-import { estimateStartingWeight, type StartingProfile } from "@/lib/starting-weights";
+import { bestE1rmOf, estimateStarting, strengthProfile, type LiftInfo, type LoggedLift, type StartingEstimate, type StartingProfile, type StrengthProfile } from "@/lib/starting-weights";
 import type { ExercisePref, GymEquipment, Plan, PlanDay, PlanExercise, WorkoutSet } from "@/lib/db/types";
 
 /** Favorites and exclusions, keyed by exercise. */
@@ -201,7 +201,71 @@ export function useStartingProfile(): StartingProfile | null {
   );
 }
 
+/** Catalog facts the starting-weight model needs for one exercise. */
+function liftInfo(catalog: Catalog, exerciseId: string, gymRows: Pick<GymEquipment, "equipment_id" | "details">[] | null): LiftInfo | null {
+  const ex = catalog.byId.get(exerciseId);
+  if (!ex) return null;
+  const primaryMuscles = (catalog.musclesOf.get(exerciseId) ?? []).filter((m) => m.role === "primary").map((m) => m.muscle_id);
+  return { name: ex.name, pattern: ex.movement_pattern, primaryMuscles, needs: catalog.needs.get(exerciseId) ?? [], gymRows };
+}
+
+/** Sessions per lift that count toward its estimated one-rep max (recent strength, not an old best). */
+const STRENGTH_SESSIONS = 3;
+
+/**
+ * How strong you are on the lifts you've logged, compared with the bodyweight model (starting-weights.ts), so a lift
+ * you've never done starts from your real strength. Uses each lift's best estimated one-rep max over its last three
+ * sessions, including today's sets. Null until loaded or when nothing useful is logged.
+ */
+export function useStrengthProfile(): StrengthProfile | null {
+  const { db } = useData();
+  const catalog = useCatalog();
+  const who = useStartingProfile();
+  const lifts = useLiveQuery(async () => {
+    const [workouts, wexs, sets] = await Promise.all([db.workouts.toArray(), db.workout_exercises.toArray(), db.sets.toArray()]);
+    const startedAt = new Map(workouts.map((w) => [w.id, w.started_at]));
+    const setsBy = new Map<string, WorkoutSet[]>();
+    for (const x of sets) setsBy.set(x.workout_exercise_id, [...(setsBy.get(x.workout_exercise_id) ?? []), x]);
+    const byExercise = new Map<string, { at: string; e1rm: number }[]>();
+    for (const w of wexs) {
+      const at = startedAt.get(w.workout_id);
+      if (!at) continue;
+      const e1rm = bestE1rmOf(setsBy.get(w.id) ?? []);
+      if (e1rm > 0) byExercise.set(w.exercise_id, [...(byExercise.get(w.exercise_id) ?? []), { at, e1rm }]);
+    }
+    return [...byExercise].map(([exerciseId, list]) => {
+      list.sort((a, b) => b.at.localeCompare(a.at));
+      return { exerciseId, e1rm: Math.max(...list.slice(0, STRENGTH_SESSIONS).map((x) => x.e1rm)) };
+    });
+  }, [db]);
+  return useMemo(() => {
+    if (!catalog || !lifts?.length) return null;
+    const logged: LoggedLift[] = [];
+    for (const l of lifts) {
+      const info = liftInfo(catalog, l.exerciseId, null);
+      if (info) logged.push({ ...info, e1rm: l.e1rm });
+    }
+    const p = strengthProfile(logged, who);
+    return p.all ? p : null;
+  }, [catalog, lifts, who]);
+}
+
 /** A starting weight (lb) for a lift with no history, or null when there's no sensible guess. */
+export function startingEstimateFor(
+  catalog: Catalog,
+  exerciseId: string,
+  who: StartingProfile | null,
+  repMin: number | null,
+  repMax: number | null,
+  gymRows: Pick<GymEquipment, "equipment_id" | "details">[] | null,
+  strength: StrengthProfile | null = null,
+): StartingEstimate | null {
+  const info = liftInfo(catalog, exerciseId, gymRows);
+  if (!info || (!who && !strength)) return null;
+  return estimateStarting({ ...info, repMin, repMax, who, strength });
+}
+
+/** Just the weight from startingEstimateFor. */
 export function startingWeightFor(
   catalog: Catalog,
   exerciseId: string,
@@ -209,11 +273,9 @@ export function startingWeightFor(
   repMin: number | null,
   repMax: number | null,
   gymRows: Pick<GymEquipment, "equipment_id" | "details">[] | null,
+  strength: StrengthProfile | null = null,
 ): number | null {
-  const ex = catalog.byId.get(exerciseId);
-  if (!ex || !who) return null;
-  const primaryMuscles = (catalog.musclesOf.get(exerciseId) ?? []).filter((m) => m.role === "primary").map((m) => m.muscle_id);
-  return estimateStartingWeight({ name: ex.name, pattern: ex.movement_pattern, primaryMuscles, needs: catalog.needs.get(exerciseId) ?? [], gymRows, repMin, repMax, who });
+  return startingEstimateFor(catalog, exerciseId, who, repMin, repMax, gymRows, strength)?.weight ?? null;
 }
 
 /** Next session's weight and reps for an exercise, from last time and this gym's equipment (or a starting-weight estimate for a new lift). */
@@ -225,9 +287,10 @@ export function suggestionFor(
   repMax: number | null,
   gymRows: Pick<GymEquipment, "equipment_id" | "details">[] | null,
   who: StartingProfile | null = null,
+  strength: StrengthProfile | null = null,
 ): Suggestion {
   const hasHistory = (last ?? []).some((s) => s.type === "working" && (s.reps ?? 0) > 0);
-  const estimate = hasHistory ? null : startingWeightFor(catalog, exerciseId, who, repMin, repMax, gymRows);
+  const estimate = hasHistory ? null : startingWeightFor(catalog, exerciseId, who, repMin, repMax, gymRows, strength);
   return suggestNext(last ?? [], repMin, repMax, loadFor(catalog.needs.get(exerciseId) ?? [], gymRows), estimate);
 }
 

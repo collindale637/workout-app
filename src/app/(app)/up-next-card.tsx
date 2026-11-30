@@ -6,7 +6,7 @@ import { useRouter } from "next/navigation";
 import { useProfile } from "@/lib/db/provider";
 import { useActiveGym, useCatalog } from "@/lib/hooks";
 import { repairSupersets, useWorkoutActions } from "@/lib/workout";
-import { suggestionFor, useGeneratorInputs, useLastSets, useStartingProfile } from "@/lib/smart";
+import { suggestionFor, useGeneratorInputs, useLastSets, useStartingProfile, useStrengthProfile } from "@/lib/smart";
 import { formatWait, groupReadiness, READY_AVG, targetGroups } from "@/lib/readiness";
 import { pickAlternative } from "@/lib/today-alt";
 import { useUpNext, useUpNextChoice } from "@/lib/up-next";
@@ -51,6 +51,7 @@ export function UpNextCard({ hasGym, children }: { hasGym: boolean; children?: R
   const planActions = usePlanActions();
   const lastSets = useLastSets((up?.items ?? []).map((i) => i.exercise_id));
   const who = useStartingProfile();
+  const strength = useStrengthProfile();
   const [options, setOptions] = useState(false);
   const [pickMuscles, setPickMuscles] = useState(false);
   const [starting, setStarting] = useState(false);
@@ -219,7 +220,7 @@ export function UpNextCard({ hasGym, children }: { hasGym: boolean; children?: R
     const s =
       catalog.byId.get(it.exercise_id)?.category === "cardio"
         ? undefined
-        : suggestionFor(catalog, it.exercise_id, lastSets?.get(it.exercise_id), it.rep_min, it.rep_max, gym ? equipmentRows : null, who);
+        : suggestionFor(catalog, it.exercise_id, lastSets?.get(it.exercise_id), it.rep_min, it.rep_max, gym ? equipmentRows : null, who, strength);
     const sLabel = suggestionLabel(s, units);
     const linkedAbove = i > 0 && it.superset_group !== null && up.items[i - 1].superset_group === it.superset_group;
     return {

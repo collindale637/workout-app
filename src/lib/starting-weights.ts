@@ -1,4 +1,5 @@
 import { loadFor, type Load } from "./progression";
+import { isPerSide } from "./units";
 import type { Experience, ExerciseEquipment, GymEquipment, Sex } from "./db/types";
 
 /*
@@ -153,25 +154,25 @@ function roundTo(raw: number, load: Load, implement: Implement): number {
   return Math.round(w * 100) / 100;
 }
 
-/**
- * A starting weight in pounds for an exercise you haven't logged, or null when there's nothing sensible to suggest
- * (no bodyweight, bodyweight-only exercise, or a lift this model doesn't cover).
- */
-export function estimateStartingWeight(args: {
+export type LiftInfo = {
   name: string;
   pattern: string | null;
   primaryMuscles: string[];
   needs: ExerciseEquipment[];
   gymRows: Pick<GymEquipment, "equipment_id" | "details">[] | null;
-  repMin: number | null;
-  repMax: number | null;
-  who: StartingProfile;
-}): number | null {
-  const { who } = args;
+};
+
+/** Used when your bodyweight isn't known but your other lifts are: bodyweight cancels out of the calibration. */
+const REFERENCE: StartingProfile = { bodyweightLb: 180, heightIn: null, sex: "male", experience: "intermediate" };
+
+type Model = { kind: KindId; lower: boolean; oneRm: number; implement: Implement; isolation: boolean };
+
+/** The bodyweight model's one-rep max for this lift, in what you'd load on its equipment (per dumbbell, per cable side). */
+function model(lift: LiftInfo, who: StartingProfile): Model | null {
   if (!who.bodyweightLb || who.bodyweightLb <= 0) return null;
-  const c = classify(args.name, args.pattern, args.primaryMuscles);
+  const c = classify(lift.name, lift.pattern, lift.primaryMuscles);
   if (!c) return null;
-  const implement = implementFor(args.needs, args.gymRows);
+  const implement = implementFor(lift.needs, lift.gymRows);
   if (!implement) return null;
 
   const kind: Kind = KINDS[c.kind];
@@ -187,9 +188,97 @@ export function estimateStartingWeight(args: {
     : implement.type === "kettlebell" ? (c.single ? 1 : 0.42)
     : implement.type === "machine" && implement.cable && isolation ? 0.8
     : 1;
+  // Two-handle cable lifts (cable crossover, cable flys) are logged per side, like dumbbells (Collin, Nov 30, 2026).
+  const side = implement.type === "machine" && implement.cable && isPerSide({ name: lift.name }) ? 0.5 : 1;
+  return { kind: c.kind, lower: kind.lower, oneRm: oneRm * factor * side, implement, isolation };
+}
+
+/*
+  Strength from your other lifts (Collin, Nov 30, 2026): "suggested weights factor in estimated strength even from
+  different exercises". For every lift you've logged, compare your estimated one-rep max (Epley, from your recent
+  working sets) with what the bodyweight model predicted for it. The ratio says how much stronger or weaker you are
+  than the model thinks, and a new lift's estimate is scaled by it: the ratio from the same kind of lift if you have
+  one (bench press → incline dumbbell press), else from the same half of the body, else (more cautiously) from
+  everything. Bodyweight cancels out of this, so it works even without a weigh-in.
+*/
+
+/** One logged lift: its catalog info and your best recent estimated one-rep max on it (pounds, as logged). */
+export type LoggedLift = LiftInfo & { e1rm: number };
+
+export type StrengthProfile = {
+  byKind: Map<string, number>;
+  upper: number | null;
+  lower: number | null;
+  all: number | null;
+};
+
+const RATIO_MIN = 0.4;
+const RATIO_MAX = 2.5;
+const clampRatio = (r: number) => Math.min(RATIO_MAX, Math.max(RATIO_MIN, r));
+/** Geometric mean: one very strong or very weak lift doesn't swing the average as much. */
+const geo = (xs: number[]) => (xs.length ? Math.exp(xs.reduce((a, x) => a + Math.log(x), 0) / xs.length) : null);
+
+export function strengthProfile(lifts: LoggedLift[], who: StartingProfile | null): StrengthProfile {
+  const ref = who?.bodyweightLb ? who : REFERENCE;
+  const byKindRaw = new Map<string, number[]>();
+  const upper: number[] = [];
+  const lower: number[] = [];
+  for (const l of lifts) {
+    if (!(l.e1rm > 0)) continue;
+    const m = model(l, ref);
+    if (!m || m.oneRm <= 0) continue;
+    const r = clampRatio(l.e1rm / m.oneRm);
+    byKindRaw.set(m.kind, [...(byKindRaw.get(m.kind) ?? []), r]);
+    (m.lower ? lower : upper).push(r);
+  }
+  const byKind = new Map([...byKindRaw].map(([k, rs]) => [k, geo(rs)!]));
+  return { byKind, upper: geo(upper), lower: geo(lower), all: geo([...upper, ...lower]) };
+}
+
+/** How much to scale the bodyweight model for this lift, and whether your logs were behind it. */
+function calibration(m: Model, strength: StrengthProfile | null): number | null {
+  if (!strength) return null;
+  const kind = strength.byKind.get(m.kind);
+  if (kind) return kind;
+  const half = m.lower ? strength.lower : strength.upper;
+  if (half) return half;
+  // Upper and lower body strength don't track each other closely: move only part of the way.
+  if (strength.all) return clampRatio(Math.pow(strength.all, 0.6));
+  return null;
+}
+
+/** Best estimated one-rep max (Epley) from working sets of 1–15 reps; 0 when there are none. */
+export function bestE1rmOf(sets: { weight: number | null; reps: number | null; type: string }[]): number {
+  let best = 0;
+  for (const s of sets) {
+    if (s.type === "warmup" || !s.weight || s.weight <= 0 || !s.reps || s.reps < 1 || s.reps > 15) continue;
+    best = Math.max(best, s.reps === 1 ? s.weight : s.weight * (1 + s.reps / 30));
+  }
+  return best;
+}
+
+export type StartingEstimate = { weight: number; fromLifts: boolean };
+
+/**
+ * A starting weight in pounds for an exercise you haven't logged, or null when there's nothing sensible to suggest
+ * (no bodyweight and no other lifts, bodyweight-only exercise, or a lift this model doesn't cover).
+ */
+export function estimateStarting(args: LiftInfo & { repMin: number | null; repMax: number | null; who: StartingProfile | null; strength?: StrengthProfile | null }): StartingEstimate | null {
+  const strength = args.strength ?? null;
+  const hasBody = !!args.who?.bodyweightLb && args.who.bodyweightLb > 0;
+  if (!hasBody && !strength?.all) return null;
+  const m = model(args, hasBody ? args.who! : REFERENCE);
+  if (!m) return null;
+  const k = calibration(m, strength);
+  if (!hasBody && k === null) return null;
 
   const reps = args.repMax ?? args.repMin ?? 10;
-  const working = (oneRm * factor) / (1 + (reps + 3) / 30);
+  const working = (m.oneRm * (k ?? 1)) / (1 + (reps + 3) / 30);
   const raw = working * 0.78;
-  return roundTo(raw, loadFor(args.needs, args.gymRows), implement);
+  return { weight: roundTo(raw, loadFor(args.needs, args.gymRows), m.implement), fromLifts: k !== null };
+}
+
+/** Same as estimateStarting, just the weight (pounds). */
+export function estimateStartingWeight(args: LiftInfo & { repMin: number | null; repMax: number | null; who: StartingProfile | null; strength?: StrengthProfile | null }): number | null {
+  return estimateStarting(args)?.weight ?? null;
 }

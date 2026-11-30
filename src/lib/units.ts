@@ -20,9 +20,19 @@ export const weightUnit = (units: Units) => (units === "kg" ? "kg" : "lb");
 export const distanceUnit = (units: Units) => (units === "kg" ? "km" : "mi");
 
 /** Default plus/minus step for the weight buttons. */
-/** Lifts done with a dumbbell in each hand: the weight shown is per dumbbell ("LB EACH"). Label only. */
+/**
+ * Two-handle cable lifts (cable crossover, cable flys, rear-delt crossovers): logged as the weight on one side's stack
+ * (Collin, Nov 30, 2026), like dumbbells.
+ */
+export const isPerSide = (ex: { name: string } | null | undefined) =>
+  Boolean(ex && /cable/i.test(ex.name) && /cross.?over|\bfl(y|ye|yes|ies)\b/i.test(ex.name) && !/one[- ]arm|single[- ]arm|curl/i.test(ex.name));
+
+/**
+ * The weight shown is per hand ("LB EACH"): a dumbbell in each hand, or one side of a two-handle cable lift.
+ * Labels, and volume counts both sides.
+ */
 export const isPerHand = (ex: { name: string } | null | undefined) =>
-  Boolean(ex && /dumbbell/i.test(ex.name) && !/one[- ]arm|single[- ]arm|goblet|pullover|concentration|one dumbbell|kickback|overhead.*extension/i.test(ex.name));
+  Boolean(ex && ((/dumbbell/i.test(ex.name) && !/one[- ]arm|single[- ]arm|goblet|pullover|concentration|one dumbbell|kickback|overhead.*extension/i.test(ex.name)) || isPerSide(ex)));
 
 export const weightStep = (units: Units) => (units === "kg" ? 2.5 : 5);
 

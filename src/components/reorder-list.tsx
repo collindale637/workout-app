@@ -178,9 +178,43 @@ export function ReorderList({ items, onReorder }: { items: ReorderItem[]; onReor
     }
   }
 
+  /**
+   * Drops a gesture that never got its pointerup/pointercancel (iOS sometimes delivers it elsewhere, e.g. when the
+   * row re-renders or a sheet opens mid-touch). Before Nov 30, 2026 a lost end left `g` set forever and every later
+   * swipe or drag on the list was ignored until the screen was reopened.
+   */
+  function abandon() {
+    const s = g.current;
+    if (!s) return;
+    clearTimeout(s.timer);
+    if (s.mode === "drag") endDrag(false);
+    else if (s.mode === "swipe") settleSwipe(s.id, s.base !== 0);
+    g.current = null;
+  }
+
+  // Backstop: an end event for the active pointer anywhere on the page finishes the gesture too.
+  useEffect(() => {
+    const end = (e: PointerEvent) => {
+      const s = g.current;
+      if (!s || e.pointerId !== s.pointerId) return;
+      // Let the row's own handler run first (it bubbles after this capture listener); clean up only if it didn't.
+      setTimeout(() => {
+        if (g.current === s) abandon();
+      }, 0);
+    };
+    document.addEventListener("pointerup", end, true);
+    document.addEventListener("pointercancel", end, true);
+    return () => {
+      document.removeEventListener("pointerup", end, true);
+      document.removeEventListener("pointercancel", end, true);
+    };
+  });
+
   const handlers = (it: ReorderItem) => ({
     onPointerDown: (e: React.PointerEvent) => {
-      if (e.button > 0 || g.current) return;
+      if (e.button > 0) return;
+      // A new touch always starts fresh: a leftover gesture means its end event was lost.
+      if (g.current) abandon();
       const base = openId === it.id ? -actionsWidth(it) : 0;
       g.current = {
         id: it.id, pointerId: e.pointerId, x: e.clientX, y: e.clientY, mode: "pending", base, dx: base,

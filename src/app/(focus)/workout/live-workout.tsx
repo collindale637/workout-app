@@ -11,7 +11,8 @@ import { useCardioTimer } from "@/lib/cardio-timer";
 import { CARDIO_TYPES, cardioElapsedSec, cardioLabel, cardioSummary, cardioTypeFor, isCardioExercise, type CardioTimer } from "@/lib/cardio";
 import { useExerciseHistory, useWorkoutActions, type RestState } from "@/lib/workout";
 import { loadFor, suggestNext } from "@/lib/progression";
-import { startingWeightFor, useStartingProfile } from "@/lib/smart";
+import { startingEstimateFor, startingWeightFor, useStartingProfile, useStrengthProfile } from "@/lib/smart";
+import { prefillSet } from "@/lib/set-prefill";
 import { useNow } from "@/lib/use-now";
 import { isAvailable } from "@/lib/availability";
 import { formatDuration, formatMax, formatWeight, fromDisplayWeight, hasBodyweightSets, isPerHand, repsWheel, secondsWheel, toDisplayWeight, VOLUME_NOTE, volumeBy, weightUnit, weightWheel, wheelNumber } from "@/lib/units";
@@ -45,6 +46,7 @@ export function LiveWorkout({ workout }: { workout: Workout }) {
   const catalog = useCatalog();
   const { gym, equipment, equipmentRows } = useActiveGym();
   const who = useStartingProfile();
+  const strength = useStrengthProfile();
   const actions = useWorkoutActions();
   const now = useNow(1000);
   const units: Units = profile?.units ?? "lb";
@@ -119,7 +121,7 @@ export function LiveWorkout({ workout }: { workout: Workout }) {
     if (!current || !history || !history.has(current.exercise_id) || isCardioWex(current)) return;
     // `who` is in the key so the starting-weight estimate fills in if your bodyweight finishes loading after the screen opens.
     const warm = warmupState(current);
-    const key = `${current.id}:${(setsBy.get(current.id) ?? []).length}:${who ? "w" : "n"}:${warm ?? ""}`;
+    const key = `${current.id}:${(setsBy.get(current.id) ?? []).length}:${who ? "w" : "n"}:${strength ? "s" : ""}:${warm ?? ""}`;
     const back = restoreDraft.current;
     if (back && back.wexId === current.id && back.count === (setsBy.get(current.id) ?? []).length) {
       restoreDraft.current = null;
@@ -133,20 +135,19 @@ export function LiveWorkout({ workout }: { workout: Workout }) {
     const lastToday = [...done].reverse().find((s) => s.type !== "warmup");
     const prev = history.get(current.exercise_id)?.last.filter((s) => s.type !== "warmup") ?? [];
     const sameSetLastTime = prev[nextSlot(done, current.target_sets ?? 3, current.skipped_sets) - 1] ?? prev[prev.length - 1];
-    // First set of an exercise: double progression from last time (more weight once you hit the top of the range).
-    const suggestion = !lastToday && prev.length ? suggestNext(prev, current.rep_min, current.rep_max, loadFor(catalog?.needs.get(current.exercise_id) ?? [], gym ? equipmentRows : null)) : null;
-    // A lift you've never logged: start from an estimate based on your bodyweight, height, sex and experience.
-    const estimate = catalog && !lastToday && !prev.length ? startingWeightFor(catalog, current.exercise_id, who, current.rep_min, current.rep_max, gym ? equipmentRows : null) : null;
-    const src = lastToday ?? sameSetLastTime;
-    const working = suggestion && suggestion.weight !== null ? suggestion.weight : (src?.weight ?? estimate ?? null);
-    const warmup = warm === "pending" ? warmupDose(working, current.rep_max, equipmentIdsOf(current.exercise_id)) : null;
+    // Double progression from last time (more weight once you hit the top of the range); its reps are every set's target.
+    const suggestion = prev.length ? suggestNext(prev, current.rep_min, current.rep_max, loadFor(catalog?.needs.get(current.exercise_id) ?? [], gym ? equipmentRows : null)) : null;
+    // A lift you've never logged: start from an estimate (your other lifts, else bodyweight, height, sex and experience).
+    const estimate = catalog && !lastToday && !prev.length ? startingWeightFor(catalog, current.exercise_id, who, current.rep_min, current.rep_max, gym ? equipmentRows : null, strength) : null;
+    const next = prefillSet({ lastToday, sameSetLastTime, suggestion, estimate, repMin: current.rep_min, repMax: current.rep_max });
+    const warmup = warm === "pending" ? warmupDose(next.weight, current.rep_max, equipmentIdsOf(current.exercise_id)) : null;
     setDraft(
       warmup
         ? { weight: warmup.weight, reps: warmup.reps, rpe: null, type: "warmup" }
-        : { weight: working, reps: suggestion?.reps ?? src?.reps ?? current.rep_max ?? null, rpe: null, type: "working" },
+        : { weight: next.weight, reps: next.reps, rpe: null, type: "working" },
     );
     setDraftFor(key);
-  }, [current, history, setsBy, draftFor, catalog, who]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [current, history, setsBy, draftFor, catalog, who, strength]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const [picker, setPicker] = useState<null | { mode: "add" } | { mode: "swap"; wex: WorkoutExercise }>(null);
   const [menuFor, setMenuFor] = useState<WorkoutExercise | null>(null);
@@ -456,11 +457,12 @@ export function LiveWorkout({ workout }: { workout: Workout }) {
     return `${sug.change === "up" ? "▲ UP" : "▼ DOWN"} ${formatWeight(Math.abs(sug.weight - sug.from), units)} ${weightUnit(units).toUpperCase()}`;
   })();
 
-  // Never logged this lift: the weight above is an estimate from your bodyweight, so say so.
+  // Never logged this lift: the weight above is an estimate (from your other lifts, else your bodyweight), so say so.
   const estHint = (() => {
     if (!current || isCardio || doneSets.some((s) => s.type !== "warmup") || draft.type === "warmup" || !history) return null;
     if ((history.get(current.exercise_id)?.last ?? []).some((s) => s.type !== "warmup")) return null;
-    return startingWeightFor(catalog, current.exercise_id, who, current.rep_min, current.rep_max, gym ? equipmentRows : null) !== null ? "EST. START" : null;
+    const e = startingEstimateFor(catalog, current.exercise_id, who, current.rep_min, current.rep_max, gym ? equipmentRows : null, strength);
+    return e ? (e.fromLifts ? "EST. FROM YOUR LIFTS" : "EST. START") : null;
   })();
 
   // The planned warm-up: say how light it is.
