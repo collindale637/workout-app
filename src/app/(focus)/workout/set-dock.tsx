@@ -375,7 +375,13 @@ export function Wheel({ label: l, options, index, onPick, onTap, tone = "blue" }
   const box = useRef<HTMLDivElement>(null);
   const lens = useRef<HTMLDivElement>(null);
   const frame = useRef(0);
-  const scrolling = useRef(false);
+  /**
+   * True while a finger (or mouse wheel, or a tap on another number) is moving the wheel, until it settles. Only those
+   * scrolls pick a value. Scrolls we cause ourselves (a new exercise's prefill moving the wheel) never do: before
+   * Nov 30, 2026 they could, which put the old number back (e.g. the last exercise's 10 reps over a 12-rep target).
+   */
+  const user = useRef(false);
+  const touching = useRef(false);
   const idle = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // The copy inside the white bar follows the scroll position on every frame (no React render involved).
@@ -386,7 +392,7 @@ export function Wheel({ label: l, options, index, onPick, onTap, tone = "blue" }
   // Follow the value when it changes from outside (typed, next set, undo), but never fight a finger mid-flick.
   useEffect(() => {
     const el = box.current;
-    if (!el || scrolling.current) return;
+    if (!el || user.current) return;
     if (Math.round(el.scrollTop / ROW) !== index) el.scrollTop = index * ROW;
     follow();
   }, [index, options.length]);
@@ -395,11 +401,32 @@ export function Wheel({ label: l, options, index, onPick, onTap, tone = "blue" }
     if (idle.current) clearTimeout(idle.current);
   }, []);
 
+  const latest = useRef(index);
+  useEffect(() => {
+    latest.current = index;
+  }, [index]);
+  const settle = () => {
+    if (idle.current) clearTimeout(idle.current);
+    idle.current = setTimeout(() => {
+      if (touching.current) return;
+      user.current = false;
+      // A value that changed from outside while the finger was down: show it now.
+      const el = box.current;
+      if (el && Math.round(el.scrollTop / ROW) !== latest.current) {
+        el.scrollTop = latest.current * ROW;
+        follow();
+      }
+    }, 160);
+  };
+  const grab = () => {
+    user.current = true;
+    if (idle.current) clearTimeout(idle.current);
+  };
+
   const onScroll = () => {
     follow();
-    scrolling.current = true;
-    if (idle.current) clearTimeout(idle.current);
-    idle.current = setTimeout(() => (scrolling.current = false), 160);
+    if (!user.current) return;
+    settle();
     cancelAnimationFrame(frame.current);
     frame.current = requestAnimationFrame(() => {
       const el = box.current;
@@ -427,6 +454,19 @@ export function Wheel({ label: l, options, index, onPick, onTap, tone = "blue" }
         aria-valuemin={0}
         aria-valuemax={options.length - 1}
         onScroll={onScroll}
+        onTouchStart={() => {
+          touching.current = true;
+          grab();
+        }}
+        onTouchEnd={() => {
+          touching.current = false;
+          settle();
+        }}
+        onTouchCancel={() => {
+          touching.current = false;
+          settle();
+        }}
+        onWheel={grab}
         onKeyDown={(e) => {
           if (e.key === "ArrowUp" || e.key === "ArrowDown") {
             e.preventDefault();
@@ -441,7 +481,12 @@ export function Wheel({ label: l, options, index, onPick, onTap, tone = "blue" }
             key={`${i}-${o}`}
             type="button"
             tabIndex={-1}
-            onClick={() => (i === index ? onTap() : box.current?.scrollTo({ top: i * ROW, behavior: "smooth" }))}
+            onClick={() => {
+              if (i === index) return onTap();
+              grab();
+              box.current?.scrollTo({ top: i * ROW, behavior: "smooth" });
+              settle();
+            }}
             className={`${row} snap-center ${dark ? "text-accent-soft/35" : "text-white/45"}`}
           >
             {o}
