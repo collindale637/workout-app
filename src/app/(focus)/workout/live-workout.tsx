@@ -112,6 +112,8 @@ export function LiveWorkout({ workout }: { workout: Workout }) {
 
   const [draft, setDraft] = useState<Draft>({ weight: null, reps: null, rpe: null, type: "working" });
   const [draftFor, setDraftFor] = useState<string | null>(null);
+  /** The set's starting weight (lb), kept on the weight wheel so its rows don't shift while you scroll. See weightWheel. */
+  const [wheelKeep, setWheelKeep] = useState<number | null>(null);
   // Undo puts back the weight/reps you had entered, instead of a fresh prefill.
   const restoreDraft = useRef<{ wexId: string; count: number; draft: Draft } | null>(null);
 
@@ -126,6 +128,7 @@ export function LiveWorkout({ workout }: { workout: Workout }) {
     if (back && back.wexId === current.id && back.count === (setsBy.get(current.id) ?? []).length) {
       restoreDraft.current = null;
       setDraft(back.draft);
+      setWheelKeep(back.draft.weight);
       setDraftFor(key);
       return;
     }
@@ -146,6 +149,7 @@ export function LiveWorkout({ workout }: { workout: Workout }) {
         ? { weight: warmup.weight, reps: warmup.reps, rpe: null, type: "warmup" }
         : { weight: next.weight, reps: next.reps, rpe: null, type: "working" },
     );
+    setWheelKeep(warmup ? warmup.weight : next.weight);
     setDraftFor(key);
   }, [current, history, setsBy, draftFor, catalog, who, strength]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -411,25 +415,26 @@ export function LiveWorkout({ workout }: { workout: Workout }) {
     const sec = Math.min(MAX_SET_SECONDS, Math.max(1, Math.round((Date.now() - holdTimer.startedAt) / 1000)));
     if ("vibrate" in navigator) navigator.vibrate?.(30);
     setHoldTimer(null);
-    setDraft({ ...draft, reps: sec });
+    setDraft((d) => ({ ...d, reps: sec }));
   }
 
   // Dock wheels (weight in display units, reps). See weightWheel / repsWheel in lib/units.
   const shownWeight = draft.weight === null ? null : toDisplayWeight(draft.weight, units);
-  const wW = weightWheel(shownWeight, isBodyweight, units);
+  const wW = weightWheel(shownWeight, isBodyweight, units, wheelKeep === null ? null : toDisplayWeight(wheelKeep, units));
   const wheelW = {
     options: wW.values.map((v) => (v === null ? (isBodyweight ? "BW" : "—") : wheelNumber(v))),
     index: wW.index,
     onPick: (i: number) => {
       const v = wW.values[i];
-      setDraft({ ...draft, weight: v === null ? null : fromDisplayWeight(v, units) });
+      // Functional: picks land from frames and timers, which can run after a newer render (Dec 2026).
+      setDraft((d) => ({ ...d, weight: v === null ? null : fromDisplayWeight(v, units) }));
     },
   };
   const wR = timed ? secondsWheel(draft.reps) : repsWheel(draft.reps);
   const wheelR = {
     options: wR.values.map((v) => (v === null ? "—" : String(v))),
     index: wR.index,
-    onPick: (i: number) => setDraft({ ...draft, reps: wR.values[i] }),
+    onPick: (i: number) => setDraft((d) => ({ ...d, reps: wR.values[i] })),
   };
 
   const targetLabel = current
@@ -617,12 +622,12 @@ export function LiveWorkout({ workout }: { workout: Workout }) {
             ? { text: estHint, tone: "plain" }
             : { text: hist?.lastDate ? `LAST TIME · ${lastTimeLabel(hist.lastDate)}` : "LAST TIME", tone: "plain" },
       last: same ? { main: `${same.weight === null ? "BW" : `${formatWeight(same.weight, units)} ${unit}`} × ${same.reps ?? "—"}${timed ? " sec" : ""}`, rpe: same.rpe !== null ? String(same.rpe) : null } : null,
-      weight: { label: weightLabel, ...wheelW, onTap: () => setTyping("weight") },
-      reps: { label: timed ? "SECONDS" : "REPS", ...wheelR, onTap: () => setTyping("reps") },
+      weight: { label: weightLabel, ...wheelW, resetKey: draftFor ?? "", onTap: () => setTyping("weight") },
+      reps: { label: timed ? "SECONDS" : "REPS", ...wheelR, resetKey: draftFor ?? "", onTap: () => setTyping("reps") },
       // Warm-ups are easy by design, so no RPE for them.
       rpe:
         draft.type === "warmup" ? null : (
-          <RpeSlider value={draft.rpe} defaultRpe={defaultRpe} resetKey={dock.id} onChange={(rpe) => setDraft({ ...draft, rpe })} bleed={false} pill plain />
+          <RpeSlider value={draft.rpe} defaultRpe={defaultRpe} resetKey={dock.id} onChange={(rpe) => setDraft((d) => ({ ...d, rpe }))} bleed={false} pill plain />
         ),
       logLabel: holdRunning ? "Stop" : logLabel,
       onLog: holdRunning ? () => stopHold() : () => void log(),
@@ -1086,8 +1091,11 @@ export function LiveWorkout({ workout }: { workout: Workout }) {
             allowBlank={typing === "weight"}
             blankLabel={isBodyweight ? "Bodyweight" : "No weight"}
             onSave={(v) => {
-              if (typing === "weight") setDraft({ ...draft, weight: v === null ? null : fromDisplayWeight(v, units) });
-              else setDraft({ ...draft, reps: v });
+              if (typing === "weight") {
+                const w = v === null ? null : fromDisplayWeight(v, units);
+                setDraft((d) => ({ ...d, weight: w }));
+                setWheelKeep(w);
+              } else setDraft((d) => ({ ...d, reps: v }));
               setTyping(null);
             }}
           />
@@ -1102,7 +1110,7 @@ export function LiveWorkout({ workout }: { workout: Workout }) {
               type="button"
               aria-pressed={draft.type === t}
               onClick={() => {
-                setDraft({ ...draft, type: t });
+                setDraft((d) => ({ ...d, type: t }));
                 setTypeOpen(false);
               }}
               className={`flex min-h-14 items-center justify-between rounded-2xl border-2 px-4 text-left ${draft.type === t ? "border-accent-strong bg-primary/15" : "border-line bg-card-2"}`}

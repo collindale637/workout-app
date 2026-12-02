@@ -356,6 +356,11 @@ export type WheelProps = {
   /** Which option is picked. */
   index: number;
   onPick: (index: number) => void;
+  /**
+   * Changes when the wheel starts a new set (the live workout passes its prefill key). Any scroll still in flight from
+   * the last set (a flick's glide, the snap) stops counting as a pick, so it can't write into the new set.
+   */
+  resetKey?: string;
   /** Tapping the picked value opens the type-it-in sheet. */
   onTap: () => void;
   /**
@@ -370,7 +375,7 @@ export type WheelProps = {
  * Built like the iOS picker: the white bar is a window onto a second copy of the list that moves in step with
  * the scroll, so numbers turn blue gradually as they slide under it instead of switching style on the row change.
  */
-export function Wheel({ label: l, options, index, onPick, onTap, tone = "blue" }: WheelProps) {
+export function Wheel({ label: l, options, index, onPick, onTap, resetKey, tone = "blue" }: WheelProps) {
   const dark = tone === "dark";
   const box = useRef<HTMLDivElement>(null);
   const lens = useRef<HTMLDivElement>(null);
@@ -383,39 +388,80 @@ export function Wheel({ label: l, options, index, onPick, onTap, tone = "blue" }
   const user = useRef(false);
   const touching = useRef(false);
   const idle = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const check = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Latest props for timers and frames, which outlive the render that scheduled them.
+  const latest = useRef(index);
+  const pick = useRef(onPick);
+  const count = useRef(options.length);
+  useEffect(() => {
+    latest.current = index;
+    pick.current = onPick;
+    count.current = options.length;
+  });
 
   // The copy inside the white bar follows the scroll position on every frame (no React render involved).
   const follow = () => {
     if (box.current && lens.current) lens.current.style.transform = `translate3d(0,${-box.current.scrollTop}px,0)`;
   };
-
-  // Follow the value when it changes from outside (typed, next set, undo), but never fight a finger mid-flick.
-  useEffect(() => {
+  const rowAt = (el: HTMLElement) => Math.max(0, Math.min(count.current - 1, Math.round(el.scrollTop / ROW)));
+  /** Still gliding or snapping: the wheel only comes to rest exactly on a row. */
+  const moving = (el: HTMLElement) => Math.abs(el.scrollTop - Math.round(el.scrollTop / ROW) * ROW) > 1;
+  /** Puts the wheel on the value Log will save. */
+  const showPicked = () => {
     const el = box.current;
-    if (!el || user.current) return;
-    if (Math.round(el.scrollTop / ROW) !== index) el.scrollTop = index * ROW;
+    if (el && rowAt(el) !== latest.current) el.scrollTop = latest.current * ROW;
     follow();
-  }, [index, options.length]);
+  };
+
+  // Follow the value when it changes from outside (typed, undo), but never fight a finger mid-flick.
+  useEffect(() => {
+    if (!box.current || user.current) return;
+    showPicked();
+  }, [index, options.length]); // eslint-disable-line react-hooks/exhaustive-deps
+  // A new set: whatever the wheel was still doing for the last one is over. Jump to the new set's value.
+  useEffect(() => {
+    cancelAnimationFrame(frame.current);
+    if (idle.current) clearTimeout(idle.current);
+    user.current = false;
+    showPicked();
+  }, [resetKey]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => () => {
     cancelAnimationFrame(frame.current);
     if (idle.current) clearTimeout(idle.current);
+    if (check.current) clearTimeout(check.current);
   }, []);
 
-  const latest = useRef(index);
-  useEffect(() => {
-    latest.current = index;
-  }, [index]);
-  const settle = () => {
+  /**
+   * The end of a finger's (or tap's) scroll. Waits for the wheel to come to rest on a row, so a busy phone (a timer
+   * firing late, mid-glide) can't end the gesture early, then takes the row it landed on as the pick. Dec 2026: on
+   * iPhone the gesture could end mid-glide; the rest of the glide moved the wheel without picking, so the wheel
+   * showed one weight and Log saved another.
+   */
+  const settle = (tries = 0) => {
     if (idle.current) clearTimeout(idle.current);
     idle.current = setTimeout(() => {
       if (touching.current) return;
-      user.current = false;
-      // A value that changed from outside while the finger was down: show it now.
       const el = box.current;
-      if (el && Math.round(el.scrollTop / ROW) !== latest.current) {
-        el.scrollTop = latest.current * ROW;
-        follow();
-      }
+      if (!el) return;
+      if (moving(el) && tries < 15) return settle(tries + 1);
+      user.current = false;
+      const i = rowAt(el);
+      if (i !== latest.current) pick.current(i);
+      follow();
+    }, 160);
+  };
+  /**
+   * After any scroll that isn't a pick (the app moving the wheel, the browser re-snapping it, the end of a glide from
+   * the last set), once it rests: if it's not on the value Log will save, put it back there. What the wheel shows is
+   * always what gets logged.
+   */
+  const recheck = (tries = 0) => {
+    if (check.current) clearTimeout(check.current);
+    check.current = setTimeout(() => {
+      const el = box.current;
+      if (!el || user.current || touching.current) return;
+      if (moving(el) && tries < 15) return recheck(tries + 1);
+      showPicked();
     }, 160);
   };
   const grab = () => {
@@ -425,14 +471,14 @@ export function Wheel({ label: l, options, index, onPick, onTap, tone = "blue" }
 
   const onScroll = () => {
     follow();
-    if (!user.current) return;
+    if (!user.current) return void recheck();
     settle();
     cancelAnimationFrame(frame.current);
     frame.current = requestAnimationFrame(() => {
       const el = box.current;
-      if (!el) return;
-      const i = Math.max(0, Math.min(options.length - 1, Math.round(el.scrollTop / ROW)));
-      if (i !== index) onPick(i);
+      if (!el || !user.current) return;
+      const i = rowAt(el);
+      if (i !== latest.current) pick.current(i);
     });
   };
 
