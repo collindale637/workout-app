@@ -43,16 +43,20 @@ export const wheelNumber = (v: number) => (Number.isInteger(v) ? String(v) : Str
  * Values for the dock's weight wheel, in display units: 0 to 1,000 lb (450 kg) in plate steps. A value off the
  * steps (typed 102.5) is slotted in so it can be shown. Bodyweight lifts start at BW (null) instead of 0; any
  * other lift starts with "—" (null) only while no weight is set.
+ *
+ * `keep`: an off-step value to keep on the wheel even after you scroll off it (the set's starting weight, e.g. a
+ * suggested 47.5). Without it the list lost a row the moment you left 47.5, every row below shifted up one, and the
+ * same finger position read one step heavier: one notch from 47.5 landed on 55, not 50 (Dec 2026).
  */
-export function weightWheel(shown: number | null, bodyweight: boolean, units: Units) {
+export function weightWheel(shown: number | null, bodyweight: boolean, units: Units, keep: number | null = null) {
   const step = weightStep(units);
   const max = units === "kg" ? 450 : 1000;
   const grid: number[] = [];
   for (let v = bodyweight ? step : 0; v <= max + 1e-9; v += step) grid.push(Math.round(v * 100) / 100);
-  if (shown !== null && shown > 0 && !grid.some((g) => Math.abs(g - shown) < 1e-6)) {
-    grid.push(shown);
-    grid.sort((a, b) => a - b);
+  for (const extra of [shown, keep]) {
+    if (extra !== null && extra > 0 && !grid.some((g) => Math.abs(g - extra) < 1e-6)) grid.push(extra);
   }
+  grid.sort((a, b) => a - b);
   const values: (number | null)[] = bodyweight || shown === null ? [null, ...grid] : grid;
   const index = shown === null || (bodyweight && shown === 0) ? 0 : values.findIndex((v) => v !== null && Math.abs(v - shown) < 1e-6);
   return { values, index: Math.max(0, index) };
